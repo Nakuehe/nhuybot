@@ -1,18 +1,19 @@
 """Core of the nhuybot simulated cryptocurrency.
 
 Provides Block with proof-of-work, Chain with JSON persistence, wallets
-with a toy signature scheme, transaction building and validation, and a
-mempool, part of a zero-dependency single-file project (Python 3.9+,
-stdlib only). Mining and the CLI are added to this module in later
-increments.
+with a toy signature scheme, transaction building and validation, a
+mempool, mining, and the command line interface — a zero-dependency
+single-file project (Python 3.9+, stdlib only).
 """
 
+import argparse
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -425,3 +426,315 @@ class Mempool:
         """Write the pool to path as canonical JSON, creating parent dirs."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(canonical(self.txs), encoding="utf-8")
+
+
+def _resolve_difficulty(explicit: Optional[int]) -> int:
+    """Resolve the PoW difficulty.
+
+    Order: explicit argument > NHUYBOT_DIFFICULTY environment variable >
+    DEFAULT_DIFFICULTY. A non-integer environment value is a clear error.
+    """
+    if explicit is not None:
+        return explicit
+    env_value = os.environ.get("NHUYBOT_DIFFICULTY")
+    if env_value is not None:
+        try:
+            return int(env_value)
+        except ValueError:
+            raise ValueError(
+                f"NHUYBOT_DIFFICULTY phải là số nguyên, nhận được: {env_value!r}"
+            ) from None
+    return DEFAULT_DIFFICULTY
+
+
+def mine_block(
+    chain, store, mempool, miner_address: str, difficulty: Optional[int] = None
+) -> Block:
+    """Mine the next block on top of ``chain`` and persist everything.
+
+    Every pending mempool transaction is re-validated with
+    ``validate_tx(tx, chain, store, set())`` — the mempool-ids set is
+    empty because the transaction being mined is by definition pending,
+    so the mempool duplicate check would be redundant while the chain
+    duplicate check still applies. Invalid transactions (and entries
+    that are not transaction objects at all) are dropped with a warning
+    on stderr; mining continues with the rest. The coinbase transaction
+    pays ``BLOCK_REWARD`` plus the fees of all included transactions to
+    ``miner_address``. Proof-of-work is brute-forced over the nonce, the
+    block is appended via ``chain.add_block``, the mined transactions
+    leave the mempool, and the chain is saved to ``<data dir>/chain.json``
+    together with the mempool at its own path.
+    """
+    difficulty = _resolve_difficulty(difficulty)
+
+    included = []
+    remaining = []
+    for tx in mempool.list():
+        if not isinstance(tx, dict):
+            print(
+                "Cảnh báo: bỏ qua mục không phải giao dịch trong mempool.",
+                file=sys.stderr,
+            )
+            remaining.append(tx)
+            continue
+        error = validate_tx(tx, chain, store, set())
+        if error is not None:
+            print(
+                f"Cảnh báo: bỏ qua giao dịch không hợp lệ: {error}",
+                file=sys.stderr,
+            )
+            remaining.append(tx)
+            continue
+        included.append(tx)
+
+    fees = sum(tx["fee"] for tx in included)
+    payload = {
+        "from": "system",
+        "to": miner_address,
+        "amount": BLOCK_REWARD + fees,
+        "fee": 0,
+        "timestamp": int(time.time()),
+    }
+    coinbase = {
+        **payload,
+        "tx_id": sha256_hex(canonical(payload)),
+        "signature": "",
+    }
+    block = Block(
+        index=chain.latest.index + 1,
+        timestamp=time.time(),
+        # Fresh list: the block must never share the mempool's list.
+        transactions=[coinbase, *included],
+        prev_hash=chain.latest_hash,
+        difficulty=difficulty,
+    )
+    while not block.is_valid_proof():
+        block.nonce += 1
+    chain.add_block(block)
+
+    # Only the mined transactions leave the mempool; dropped ones stay.
+    mempool.txs = remaining
+
+    chain.save(get_data_dir() / "chain.json")
+    mempool.save()
+    return block
+
+
+# --- CLI ---
+
+
+class _CliParser(argparse.ArgumentParser):
+    """Argument parser reporting usage errors in the CLI's error style."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"Lỗi: {message}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _cmd_wallet_new(args) -> int:
+    store = WalletStore(get_data_dir() / "wallets.json")
+    wallet = store.new()
+    print(f"Đã tạo ví mới: {wallet['address']}")
+    return 0
+
+
+def _cmd_wallet_list(args) -> int:
+    store = WalletStore(get_data_dir() / "wallets.json")
+    wallets = store.list()
+    if not wallets:
+        print("Chưa có ví nào.")
+        return 0
+    for wallet in wallets:
+        print(wallet["address"])
+    return 0
+
+
+def _cmd_send(args) -> int:
+    chain = Chain.load_or_create(get_data_dir() / "chain.json")
+    store = WalletStore(get_data_dir() / "wallets.json")
+    mempool = Mempool.load(get_data_dir() / "mempool.json")
+    wallet = store.get(args.src)
+    if wallet is None:
+        raise ValueError(f"Không tìm thấy ví của người gửi {args.src}.")
+    tx = build_transaction(wallet, args.dst, args.amount, args.fee)
+    error = validate_tx(tx, chain, store, mempool.ids())
+    if error is not None:
+        raise ValueError(error)
+    mempool.add(tx)
+    mempool.save()
+    print(
+        f"Đã gửi {args.amount} {TICKER} từ {args.src} đến {args.dst} "
+        f"(phí {args.fee} {TICKER})."
+    )
+    print(f"Giao dịch đang chờ trong mempool, mã: {tx['tx_id']}")
+    return 0
+
+
+def _cmd_mine(args) -> int:
+    # Chain.save does not create the data directory; do it before saving.
+    get_data_dir().mkdir(parents=True, exist_ok=True)
+    chain = Chain.load_or_create(get_data_dir() / "chain.json")
+    store = WalletStore(get_data_dir() / "wallets.json")
+    mempool = Mempool.load(get_data_dir() / "mempool.json")
+    block = mine_block(
+        chain, store, mempool, args.address, difficulty=args.difficulty
+    )
+    coinbase = block.transactions[0]
+    print(
+        f"Đã đào khối #{block.index} (độ khó {block.difficulty}, "
+        f"{len(block.transactions)} giao dịch)."
+    )
+    print(f"Phần thưởng: {coinbase['amount']} {TICKER} cho {args.address}.")
+    print(f"Mã khối: {block.compute_hash()}")
+    return 0
+
+
+def _cmd_balance(args) -> int:
+    chain = Chain.load_or_create(get_data_dir() / "chain.json")
+    balance = confirmed_balance(args.address, chain)
+    print(f"Số dư: {balance} {TICKER}")
+    return 0
+
+
+def _cmd_txs(args) -> int:
+    chain = Chain.load_or_create(get_data_dir() / "chain.json")
+    address = args.address
+    found = False
+    for tx in all_transactions(chain):
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(tx["timestamp"]))
+        if tx["from"] == address:
+            print(
+                f"- {when} | gửi {tx['amount']} {TICKER} đến {tx['to']} "
+                f"| phí {tx['fee']} | mã {tx['tx_id']}"
+            )
+            found = True
+        elif tx["to"] == address:
+            print(
+                f"- {when} | nhận {tx['amount']} {TICKER} từ {tx['from']} "
+                f"| phí {tx['fee']} | mã {tx['tx_id']}"
+            )
+            found = True
+    if not found:
+        print("Chưa có giao dịch nào.")
+    return 0
+
+
+def _cmd_chain(args) -> int:
+    chain = Chain.load_or_create(get_data_dir() / "chain.json")
+    blocks = chain.blocks
+    if args.limit is not None:
+        if args.limit < 1:
+            raise ValueError("--limit phải là số nguyên từ 1 trở lên.")
+        blocks = blocks[-args.limit:]
+    for block in blocks:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(block.timestamp))
+        print(
+            f"Khối #{block.index} | hash: {block.compute_hash()} "
+            f"| nonce: {block.nonce} | độ khó: {block.difficulty} "
+            f"| {len(block.transactions)} giao dịch | {when}"
+        )
+    return 0
+
+
+def _cmd_status(args) -> int:
+    chain = Chain.load_or_create(get_data_dir() / "chain.json")
+    store = WalletStore(get_data_dir() / "wallets.json")
+    mempool = Mempool.load(get_data_dir() / "mempool.json")
+    supply = sum(
+        tx["amount"]
+        for tx in all_transactions(chain)
+        if tx["from"] == "system"
+    )
+    print(f"Chiều cao (height): {len(chain.blocks) - 1}")
+    print(f"Tổng cung (supply): {supply} {TICKER}")
+    print(f"Độ khó mới nhất (difficulty): {chain.latest.difficulty}")
+    print(f"Giao dịch chờ (mempool): {len(mempool.list())}")
+    print(f"Số ví (wallets): {len(store.list())}")
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _CliParser(
+        description=f"{DISPLAY_NAME} ({TICKER}) — đồng tiền ảo mô phỏng."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    wallet_parser = sub.add_parser("wallet", help="Quản lý ví")
+    wallet_sub = wallet_parser.add_subparsers(dest="wallet_command", required=True)
+    wallet_sub.add_parser("new", help="Tạo ví mới").set_defaults(
+        func=_cmd_wallet_new
+    )
+    wallet_sub.add_parser("list", help="Liệt kê các ví").set_defaults(
+        func=_cmd_wallet_list
+    )
+
+    send_parser = sub.add_parser("send", help="Gửi coin (vào mempool chờ đào)")
+    send_parser.add_argument("src", metavar="from", help="Địa chỉ ví gửi")
+    send_parser.add_argument("dst", metavar="to", help="Địa chỉ ví nhận")
+    send_parser.add_argument(
+        "amount", metavar="amount", type=int, help="Số lượng gửi (số nguyên >= 1)"
+    )
+    send_parser.add_argument(
+        "--fee", type=int, default=0, help="Phí giao dịch (mặc định 0)"
+    )
+    send_parser.set_defaults(func=_cmd_send)
+
+    mine_parser = sub.add_parser("mine", help="Đào khối mới nhận thưởng")
+    mine_parser.add_argument(
+        "address", metavar="address", help="Địa chỉ nhận phần thưởng"
+    )
+    mine_parser.add_argument(
+        "--difficulty",
+        type=int,
+        default=None,
+        help="Độ khó PoW (mặc định: NHUYBOT_DIFFICULTY hoặc 4)",
+    )
+    mine_parser.set_defaults(func=_cmd_mine)
+
+    balance_parser = sub.add_parser("balance", help="Xem số dư của một địa chỉ")
+    balance_parser.add_argument(
+        "address", metavar="address", help="Địa chỉ cần xem số dư"
+    )
+    balance_parser.set_defaults(func=_cmd_balance)
+
+    txs_parser = sub.add_parser("txs", help="Xem lịch sử giao dịch của một địa chỉ")
+    txs_parser.add_argument(
+        "address", metavar="address", help="Địa chỉ cần xem"
+    )
+    txs_parser.set_defaults(func=_cmd_txs)
+
+    chain_parser = sub.add_parser("chain", help="Xem các khối đã đào")
+    chain_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Chỉ hiện N khối gần nhất",
+    )
+    chain_parser.set_defaults(func=_cmd_chain)
+
+    status_parser = sub.add_parser("status", help="Xem trạng thái mạng")
+    status_parser.set_defaults(func=_cmd_status)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        # --help exits 0; usage errors exit 1 via _CliParser.error().
+        return exc.code if isinstance(exc.code, int) else 1
+    try:
+        return args.func(args)
+    except Exception as exc:
+        # Corrupt data files and bad input degrade to a clear message —
+        # never a traceback.
+        print(f"Lỗi: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

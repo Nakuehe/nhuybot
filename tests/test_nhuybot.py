@@ -1,11 +1,15 @@
 """Tests for nhuybot core: Block, Proof-of-Work, Chain persistence, wallets,
-transactions, validation and mempool.
+transactions, validation, mempool, mining and the CLI.
 
 Run from the project root:  python3 tests/test_nhuybot.py -v
 """
 
+import contextlib
+import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,6 +72,22 @@ def make_funded_chain(tempdir, address, amount):
     chain.add_block(block)
     chain.save(Path(tempdir) / "chain.json")
     return chain
+
+
+def run_cli(tempdir, *args):
+    """Run the nhuybot CLI in a subprocess isolated to tempdir.
+
+    NHUYBOT_HOME points at tempdir, so tests never touch real data files.
+    """
+    env = {**os.environ, "NHUYBOT_HOME": str(tempdir)}
+    return subprocess.run(
+        [sys.executable, "nhuybot.py", *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=str(PROJECT_ROOT),
+    )
 
 
 class BlockTests(unittest.TestCase):
@@ -437,6 +457,174 @@ class MempoolTests(unittest.TestCase):
             pool = nhuybot.Mempool.load(path)
             self.assertEqual(pool.list(), [])
             self.assertEqual(pool.ids(), set())
+
+
+class MiningTests(unittest.TestCase):
+    def test_mine_includes_tx_and_coinbase_with_fees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"NHUYBOT_HOME": tmp}):
+                store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+                sender = store.new()
+                chain = make_funded_chain(tmp, sender["address"], 100)
+                recipient = nhuybot.new_wallet()
+                tx = nhuybot.build_transaction(sender, recipient["address"], 10, 2)
+                mempool = nhuybot.Mempool(Path(tmp) / "mempool.json")
+                mempool.add(tx)
+                miner = nhuybot.new_wallet()
+
+                block = nhuybot.mine_block(
+                    chain, store, mempool, miner["address"], difficulty=1
+                )
+
+                # The new block holds the mined transaction plus the coinbase.
+                self.assertIs(chain.blocks[-1], block)
+                self.assertEqual(len(block.transactions), 2)
+                coinbase = block.transactions[0]
+                self.assertEqual(coinbase["from"], "system")
+                self.assertEqual(coinbase["to"], miner["address"])
+                self.assertEqual(coinbase["fee"], 0)
+                self.assertEqual(coinbase["signature"], "")
+                self.assertEqual(coinbase["amount"], 52)  # 50 reward + fee 2
+                self.assertEqual(
+                    coinbase["tx_id"],
+                    nhuybot.sha256_hex(
+                        nhuybot.canonical(
+                            {k: coinbase[k] for k in nhuybot.TX_FIELDS}
+                        )
+                    ),
+                )
+                self.assertEqual(block.transactions[1]["tx_id"], tx["tx_id"])
+                # Sender paid 10 + fee 2; the miner collected the coinbase.
+                self.assertEqual(
+                    nhuybot.confirmed_balance(sender["address"], chain), 88
+                )
+                self.assertEqual(
+                    nhuybot.confirmed_balance(miner["address"], chain), 52
+                )
+                self.assertEqual(
+                    nhuybot.confirmed_balance(recipient["address"], chain), 10
+                )
+                # The mined transaction left the mempool; the chain was saved.
+                self.assertEqual(mempool.list(), [])
+                saved = nhuybot.Chain.load(Path(tmp) / "chain.json")
+                self.assertEqual(len(saved.blocks), len(chain.blocks))
+
+    def test_mine_drops_invalid_mempool_tx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"NHUYBOT_HOME": tmp}):
+                store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+                sender = store.new()
+                chain = make_funded_chain(tmp, sender["address"], 100)
+                recipient = nhuybot.new_wallet()
+                bad = nhuybot.build_transaction(
+                    sender, recipient["address"], 10, 0
+                )
+                bad["amount"] = 999  # tampered after signing -> invalid
+                mempool = nhuybot.Mempool(Path(tmp) / "mempool.json")
+                mempool.add(bad)
+                miner = nhuybot.new_wallet()
+
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    block = nhuybot.mine_block(
+                        chain, store, mempool, miner["address"], difficulty=1
+                    )
+
+                self.assertIn("Cảnh báo", stderr.getvalue())
+                # Mining continued anyway: the block holds only the coinbase.
+                self.assertEqual(len(block.transactions), 1)
+                self.assertEqual(block.transactions[0]["from"], "system")
+                self.assertEqual(block.transactions[0]["amount"], 50)
+                # The invalid transaction was not mined and stays pending.
+                self.assertEqual(mempool.list(), [bad])
+
+    def test_difficulty_resolution(self):
+        # Explicit argument beats the environment variable, which beats the
+        # default; a non-integer environment value is a clear error.
+        with mock.patch.dict(os.environ, {"NHUYBOT_DIFFICULTY": "2"}):
+            self.assertEqual(nhuybot._resolve_difficulty(1), 1)
+            self.assertEqual(nhuybot._resolve_difficulty(None), 2)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                nhuybot._resolve_difficulty(None), nhuybot.DEFAULT_DIFFICULTY
+            )
+        with mock.patch.dict(os.environ, {"NHUYBOT_DIFFICULTY": "xyz"}):
+            with self.assertRaises(ValueError):
+                nhuybot._resolve_difficulty(None)
+
+
+class CliTests(unittest.TestCase):
+    def test_cli_smoke_wallet_new_and_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_cli(tmp, "wallet", "new")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((Path(tmp) / "wallets.json").exists())
+
+            result = run_cli(tmp, "status")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("height", result.stdout)
+
+    def test_cli_send_overspend_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+            sender = store.new()
+            make_funded_chain(tmp, sender["address"], 100)
+            recipient = nhuybot.new_wallet()
+
+            result = run_cli(
+                tmp, "send", sender["address"], recipient["address"], "999"
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+            # A rejected send leaves no mempool behind.
+            self.assertFalse((Path(tmp) / "mempool.json").exists())
+
+    def test_cli_corrupted_chain_file_reports_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "chain.json").write_text(
+                "{{{ khong phai json", encoding="utf-8"
+            )
+            result = run_cli(tmp, "status")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Lỗi:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_mine_creates_missing_data_dir(self):
+        # Parked finding: Chain.save does not create the data directory, so
+        # the CLI must mkdir before the first save.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "chua" / "ton" / "tai"  # does not exist yet
+            result = run_cli(
+                home, "mine", "NHU000000000000", "--difficulty", "1"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((home / "chain.json").exists())
+            self.assertTrue((home / "mempool.json").exists())
+
+    def test_cli_corrupted_wallet_file_reports_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "wallets.json").write_text(
+                "{ loi json", encoding="utf-8"
+            )
+            result = run_cli(tmp, "wallet", "list")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Lỗi:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_malformed_mempool_entry_reports_error(self):
+        # Parked finding: a valid-JSON list whose entries are not transaction
+        # objects must degrade to a clear error, never a traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+            sender = store.new()
+            (Path(tmp) / "mempool.json").write_text("[42]", encoding="utf-8")
+
+            result = run_cli(
+                tmp, "send", sender["address"], "NHUbbbbbbbbbbbb", "1"
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Lỗi:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":
