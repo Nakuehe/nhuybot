@@ -1,15 +1,17 @@
 """Core of the nhuybot simulated cryptocurrency.
 
-Provides Block with proof-of-work, Chain with JSON persistence, and
-wallets with a toy signature scheme, part of a zero-dependency
-single-file project (Python 3.9+, stdlib only). Transactions, mining,
-and the CLI are added to this module in later increments.
+Provides Block with proof-of-work, Chain with JSON persistence, wallets
+with a toy signature scheme, transaction building and validation, and a
+mempool, part of a zero-dependency single-file project (Python 3.9+,
+stdlib only). Mining and the CLI are added to this module in later
+increments.
 """
 
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -260,3 +262,161 @@ class WalletStore:
         """Write wallets to path as canonical JSON, creating parent dirs."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(canonical(self.wallets), encoding="utf-8")
+
+
+TX_FIELDS = ("from", "to", "amount", "fee", "timestamp")
+
+_ADDRESS_RE = re.compile(r"NHU[0-9a-f]{12}")
+
+
+def build_transaction(wallet: dict, to_addr: str, amount: int, fee: int) -> dict:
+    """Build a transaction from wallet to to_addr, signed and tx_id-stamped.
+
+    The signed payload covers TX_FIELDS; tx_id is the SHA-256 of the
+    canonical payload. The wallet dict is only read, never mutated.
+    """
+    payload = {
+        "from": wallet["address"],
+        "to": to_addr,
+        "amount": amount,
+        "fee": fee,
+        "timestamp": int(time.time()),
+    }
+    tx = {**payload}
+    tx["tx_id"] = sha256_hex(canonical(payload))
+    tx["signature"] = sign_payload(wallet["private_key"], payload)
+    return tx
+
+
+def all_transactions(chain) -> list:
+    """All transactions across all blocks of chain, in chain order.
+
+    Returns the blocks' own tx dicts — callers must not mutate them.
+    """
+    txs = []
+    for block in chain.blocks:
+        txs.extend(block.transactions)
+    return txs
+
+
+def chain_tx_ids(chain) -> set:
+    """Every tx_id in the chain, coinbase txs included."""
+    return {tx["tx_id"] for tx in all_transactions(chain)}
+
+
+def confirmed_balance(address: str, chain) -> int:
+    """Confirmed balance for address: amounts received minus amounts sent.
+
+    Per tx: to == address adds amount; from == address subtracts
+    amount + fee.
+    """
+    balance = 0
+    for tx in all_transactions(chain):
+        if tx["to"] == address:
+            balance += tx["amount"]
+        if tx["from"] == address:
+            balance -= tx["amount"] + tx["fee"]
+    return balance
+
+
+def validate_tx(tx: dict, chain, store, mempool_ids: set) -> Optional[str]:
+    """Validate a user transaction; return None if valid, else a message.
+
+    Checks, in order: address format for from/to, from != to, amount
+    (int >= 1), fee (int >= 0), sender wallet in the store, signature,
+    duplicate tx_id (chain or mempool), and confirmed balance covering
+    amount + fee. Coinbase txs ("from": "system") are never validated
+    here; if one were passed, the address-format check rejects it.
+    Signature verification never propagates exceptions: any failure
+    (e.g. TypeError from hmac.compare_digest on a non-ASCII signature)
+    counts as invalid.
+    """
+    sender = tx.get("from")
+    recipient = tx.get("to")
+    if not isinstance(sender, str) or not _ADDRESS_RE.fullmatch(sender):
+        return "Địa chỉ người gửi không hợp lệ."
+    if not isinstance(recipient, str) or not _ADDRESS_RE.fullmatch(recipient):
+        return "Địa chỉ người nhận không hợp lệ."
+    if sender == recipient:
+        return "Người gửi và người nhận không được trùng nhau."
+    amount = tx.get("amount")
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount < 1:
+        return "Số tiền gửi phải là số nguyên từ 1 trở lên."
+    fee = tx.get("fee")
+    if not isinstance(fee, int) or isinstance(fee, bool) or fee < 0:
+        return "Phí giao dịch phải là số nguyên từ 0 trở lên."
+    wallet = store.get(sender)
+    if wallet is None:
+        return "Không tìm thấy ví của người gửi."
+    payload = {field: tx.get(field) for field in TX_FIELDS}
+    try:
+        signature_ok = verify_payload(
+            wallet["private_key"], payload, tx.get("signature", "")
+        )
+    except Exception:
+        signature_ok = False
+    if not signature_ok:
+        return "Chữ ký không hợp lệ."
+    tx_id = tx.get("tx_id")
+    if tx_id in chain_tx_ids(chain) or tx_id in mempool_ids:
+        return "Giao dịch này đã tồn tại trong chuỗi khối hoặc mempool."
+    balance = confirmed_balance(sender, chain)
+    if balance < amount + fee:
+        return (
+            f"Số dư không đủ: hiện có {balance}, cần {amount + fee} "
+            "(gồm phí)."
+        )
+    return None
+
+
+class Mempool:
+    """Pending transactions not yet mined, persisted as a JSON list.
+
+    The constructor only records the path (it does not read the file);
+    use ``Mempool.load(path)`` to read an existing pool.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.txs = []
+
+    @classmethod
+    def load(cls, path) -> "Mempool":
+        """Read the mempool from path; a missing file gives an empty pool."""
+        pool = cls(path)
+        p = Path(path)
+        if not p.exists():
+            return pool
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"cannot read mempool file {p}: {exc}")
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"corrupt mempool file {p}: invalid JSON ({exc})"
+            )
+        if not isinstance(data, list):
+            raise ValueError(
+                f"corrupt mempool file {p}: expected a JSON list"
+            )
+        pool.txs = data
+        return pool
+
+    def add(self, tx) -> None:
+        """Append a transaction to the pool."""
+        self.txs.append(tx)
+
+    def list(self) -> list:
+        """All pending transactions, in arrival order."""
+        return list(self.txs)
+
+    def ids(self) -> set:
+        """The tx_ids of all pending transactions."""
+        return {tx["tx_id"] for tx in self.txs}
+
+    def save(self) -> None:
+        """Write the pool to path as canonical JSON, creating parent dirs."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(canonical(self.txs), encoding="utf-8")
