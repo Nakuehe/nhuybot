@@ -324,8 +324,9 @@ def validate_tx(tx: dict, chain, store, mempool_ids: set) -> Optional[str]:
 
     Checks, in order: address format for from/to, from != to, amount
     (int >= 1), fee (int >= 0), sender wallet in the store, signature,
-    duplicate tx_id (chain or mempool), and confirmed balance covering
-    amount + fee. Coinbase txs ("from": "system") are never validated
+    tx_id integrity (recomputed from the signed payload), duplicate
+    tx_id (chain or mempool), and confirmed balance covering amount
+    + fee. Coinbase txs ("from": "system") are never validated
     here; if one were passed, the address-format check rejects it.
     Signature verification never propagates exceptions: any failure
     (e.g. TypeError from hmac.compare_digest on a non-ASCII signature)
@@ -357,8 +358,12 @@ def validate_tx(tx: dict, chain, store, mempool_ids: set) -> Optional[str]:
         signature_ok = False
     if not signature_ok:
         return "Chữ ký không hợp lệ."
-    tx_id = tx.get("tx_id")
-    if tx_id in chain_tx_ids(chain) or tx_id in mempool_ids:
+    # Integrity: tx_id must equal the hash of the signed payload, so a
+    # valid signature cannot be replayed under a mutated or missing id.
+    expected_tx_id = sha256_hex(canonical(payload))
+    if tx.get("tx_id") != expected_tx_id:
+        return "Mã giao dịch không hợp lệ."
+    if expected_tx_id in chain_tx_ids(chain) or expected_tx_id in mempool_ids:
         return "Giao dịch này đã tồn tại trong chuỗi khối hoặc mempool."
     balance = confirmed_balance(sender, chain)
     if balance < amount + fee:

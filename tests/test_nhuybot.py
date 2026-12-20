@@ -344,6 +344,33 @@ class ValidateTxTests(unittest.TestCase):
                 nhuybot.validate_tx(tx, chain, store, set())
             )
 
+    def test_validate_tx_rejects_mutated_tx_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+            sender = store.new()
+            chain = make_funded_chain(tmp, sender["address"], 100)
+            recipient = nhuybot.new_wallet()
+            tx = nhuybot.build_transaction(sender, recipient["address"], 30, 1)
+            # Sanity: the untouched tx validates.
+            self.assertIsNone(nhuybot.validate_tx(tx, chain, store, set()))
+            # The signature covers TX_FIELDS only, so mutating tx_id keeps
+            # the signature valid — but the id no longer matches the signed
+            # payload and must be rejected (N copies of one spend must not
+            # all validate).
+            mutated = {**tx, "tx_id": "f" * 64}
+            self.assertIsNotNone(
+                nhuybot.validate_tx(mutated, chain, store, set())
+            )
+            mutated2 = {**tx, "tx_id": "e" * 64}
+            self.assertIsNotNone(
+                nhuybot.validate_tx(mutated2, chain, store, set())
+            )
+            # tx_id stripped entirely (tx.get -> None) must fail too.
+            stripped = {k: v for k, v in tx.items() if k != "tx_id"}
+            self.assertIsNotNone(
+                nhuybot.validate_tx(stripped, chain, store, set())
+            )
+
     def test_validate_tx_rejects_self_send(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
