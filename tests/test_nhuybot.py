@@ -74,12 +74,15 @@ def make_funded_chain(tempdir, address, amount):
     return chain
 
 
-def run_cli(tempdir, *args):
+def run_cli(tempdir, *args, extra_env=None):
     """Run the nhuybot CLI in a subprocess isolated to tempdir.
 
     NHUYBOT_HOME points at tempdir, so tests never touch real data files.
+    extra_env optionally overrides/adds environment variables.
     """
     env = {**os.environ, "NHUYBOT_HOME": str(tempdir)}
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, "nhuybot.py", *args],
         env=env,
@@ -88,6 +91,22 @@ def run_cli(tempdir, *args):
         encoding="utf-8",
         cwd=str(PROJECT_ROOT),
     )
+
+
+def cli_new_wallet(tempdir):
+    """Create a wallet through the CLI and return its address."""
+    result = run_cli(tempdir, "wallet", "new")
+    assert result.returncode == 0, result.stderr
+    match = re.search(r"(NHU[0-9a-f]{12})", result.stdout)
+    assert match, result.stdout
+    return match.group(1)
+
+
+def parse_int(text, pattern):
+    """Extract the first integer captured by pattern from text."""
+    match = re.search(pattern, text)
+    assert match is not None, f"{pattern!r} not found in {text!r}"
+    return int(match.group(1))
 
 
 class BlockTests(unittest.TestCase):
@@ -101,6 +120,18 @@ class BlockTests(unittest.TestCase):
             re.fullmatch(r"[0-9a-f]{64}", h),
             "block hash is not 64 lowercase hex chars: %r" % h,
         )
+
+    def test_block_copies_transactions_list(self):
+        # M6: Block.__init__ must copy the caller's transactions list so
+        # later mutation of the input list cannot change the block.
+        txs = [{"tx_id": "a" * 64}]
+        block = nhuybot.Block(
+            index=1, timestamp=1700000000.0, transactions=txs, prev_hash="0" * 64
+        )
+        txs.append({"tx_id": "b" * 64})
+        del txs[0]
+        self.assertEqual(len(block.transactions), 1)
+        self.assertEqual(block.transactions[0]["tx_id"], "a" * 64)
 
     def test_pow_difficulty_1(self):
         block = nhuybot.Block(
@@ -233,6 +264,23 @@ class WalletStoreTests(unittest.TestCase):
             self.assertEqual(found["address"], w1["address"])
             self.assertEqual(found["private_key"], w1["private_key"])
             self.assertIsNone(reopened.get("NHUffffffffffff"))
+
+    def test_wallet_store_get_returns_copy(self):
+        # M6: get() must return a copy so callers cannot mutate the
+        # store's internal wallet dicts.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wallets.json"
+            store = nhuybot.WalletStore(path)
+            w = store.new()
+            original_key = w["private_key"]
+            found = store.get(w["address"])
+            self.assertIsNotNone(found)
+            assert found is not None  # for type narrowing
+            found["private_key"] = "tampered"
+            again = store.get(w["address"])
+            self.assertIsNotNone(again)
+            assert again is not None  # for type narrowing
+            self.assertEqual(again["private_key"], original_key)
 
 
 class TransactionTests(unittest.TestCase):
@@ -458,6 +506,24 @@ class MempoolTests(unittest.TestCase):
             self.assertEqual(pool.list(), [])
             self.assertEqual(pool.ids(), set())
 
+    def test_mempool_replace(self):
+        # M6: replace() swaps the pool's contents in one step; mine_block
+        # uses it instead of assigning to .txs directly.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mempool.json"
+            pool = nhuybot.Mempool(path)
+            w1 = nhuybot.new_wallet()
+            w2 = nhuybot.new_wallet()
+            tx1 = nhuybot.build_transaction(w1, w2["address"], 5, 0)
+            tx2 = nhuybot.build_transaction(w1, w2["address"], 7, 0)
+            pool.add(tx1)
+            pool.replace([tx2])
+            self.assertEqual(pool.list(), [tx2])
+            self.assertEqual(pool.ids(), {tx2["tx_id"]})
+            pool.save()
+            reloaded = nhuybot.Mempool.load(path)
+            self.assertEqual(reloaded.list(), [tx2])
+
 
 class MiningTests(unittest.TestCase):
     def test_mine_includes_tx_and_coinbase_with_fees(self):
@@ -538,6 +604,50 @@ class MiningTests(unittest.TestCase):
                 # The invalid transaction was not mined and stays pending.
                 self.assertEqual(mempool.list(), [bad])
 
+    def test_mine_block_drops_aggregate_overspend(self):
+        # C1 defense-in-depth: a hand-crafted mempool can hold two txs
+        # from one sender that are each valid against the confirmed
+        # balance alone but jointly overspend it. Mining must drop the
+        # second (with a warning) and never produce a negative balance.
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"NHUYBOT_HOME": tmp}):
+                store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+                sender = store.new()
+                chain = make_funded_chain(tmp, sender["address"], 50)
+                b = nhuybot.new_wallet()
+                c = nhuybot.new_wallet()
+                tx1 = nhuybot.build_transaction(sender, b["address"], 30, 0)
+                tx2 = nhuybot.build_transaction(sender, c["address"], 30, 1)
+                mempool = nhuybot.Mempool(Path(tmp) / "mempool.json")
+                mempool.add(tx1)
+                mempool.add(tx2)
+                miner = nhuybot.new_wallet()
+
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    block = nhuybot.mine_block(
+                        chain, store, mempool, miner["address"], difficulty=1
+                    )
+
+                # Only tx1 fits: 30 <= 50, but 30 + (30+1) > 50.
+                self.assertEqual(len(block.transactions), 2)
+                self.assertEqual(block.transactions[1]["tx_id"], tx1["tx_id"])
+                self.assertIn("Cảnh báo", stderr.getvalue())
+                # The dropped tx stays pending; balances never go below 0.
+                self.assertEqual(mempool.list(), [tx2])
+                self.assertEqual(
+                    nhuybot.confirmed_balance(sender["address"], chain), 20
+                )
+                for addr in (
+                    sender["address"],
+                    b["address"],
+                    c["address"],
+                    miner["address"],
+                ):
+                    self.assertGreaterEqual(
+                        nhuybot.confirmed_balance(addr, chain), 0
+                    )
+
     def test_difficulty_resolution(self):
         # Explicit argument beats the environment variable, which beats the
         # default; a non-integer environment value is a clear error.
@@ -579,6 +689,146 @@ class CliTests(unittest.TestCase):
             # A rejected send leaves no mempool behind.
             self.assertFalse((Path(tmp) / "mempool.json").exists())
 
+    def test_cli_send_rejects_aggregate_overspend(self):
+        # C1 repro (reviewer): A has 50 NHU; two ordinary sends of 30 to
+        # different recipients (different tx_ids) must not BOTH be
+        # accepted — mining them would leave A at -10 NHU.
+        with tempfile.TemporaryDirectory() as tmp:
+            a = cli_new_wallet(tmp)
+            result = run_cli(tmp, "mine", a, "--difficulty", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            result = run_cli(tmp, "send", a, cli_new_wallet(tmp), "30")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            result = run_cli(tmp, "send", a, cli_new_wallet(tmp), "30")
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+            # The error reports the available and pending numbers.
+            self.assertIn("20", result.stderr)  # available
+            self.assertIn("30", result.stderr)  # pending
+            # Only the first send is pending.
+            pool = json.loads(
+                (Path(tmp) / "mempool.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(pool), 1)
+
+    def test_cli_send_rejects_aggregate_overspend_with_fee(self):
+        # C1 fee variant: 30 fee 0 + 30 fee 1 from a 50 balance would
+        # leave A at -11 after mining; the second send must be rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            a = cli_new_wallet(tmp)
+            result = run_cli(tmp, "mine", a, "--difficulty", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            result = run_cli(tmp, "send", a, cli_new_wallet(tmp), "30")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            result = run_cli(
+                tmp, "send", a, cli_new_wallet(tmp), "30", "--fee", "1"
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+
+    def test_cli_mine_never_mines_negative_balance(self):
+        # C1 defense-in-depth via the CLI: a hand-edited mempool.json
+        # holding two jointly-overspending txs from one sender. Mining
+        # must include only the first (with a warning) and no address
+        # may end up with a negative balance.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+            sender = store.new()
+            make_funded_chain(tmp, sender["address"], 50)
+            b = nhuybot.new_wallet()
+            c = nhuybot.new_wallet()
+            tx1 = nhuybot.build_transaction(sender, b["address"], 30, 0)
+            tx2 = nhuybot.build_transaction(sender, c["address"], 30, 1)
+            (Path(tmp) / "mempool.json").write_text(
+                json.dumps([tx1, tx2]), encoding="utf-8"
+            )
+            miner = nhuybot.new_wallet()
+
+            result = run_cli(tmp, "mine", miner["address"], "--difficulty", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Cảnh báo", result.stderr)
+
+            # Sender paid only the first tx: 50 - 30 = 20, never negative.
+            result = run_cli(tmp, "balance", sender["address"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Số dư: 20 NHU", result.stdout)
+            for addr in (
+                sender["address"],
+                b["address"],
+                c["address"],
+                miner["address"],
+            ):
+                result = run_cli(tmp, "balance", addr)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                balance = parse_int(result.stdout, r"Số dư: (-?\d+)")
+                self.assertGreaterEqual(balance, 0, addr)
+
+    def test_cli_status_supply_reconciles_with_balances(self):
+        # M1 repro (reviewer): A mines 50, A sends 10 to B (fee 2), B
+        # mines. Supply must count reward-only issuance: 100, not 102
+        # (fees are transfers of existing money, not new creation), and
+        # must equal the sum of the confirmed balances (A=38, B=62).
+        with tempfile.TemporaryDirectory() as tmp:
+            a = cli_new_wallet(tmp)
+            b = cli_new_wallet(tmp)
+            for args in (
+                ("mine", a, "--difficulty", "1"),
+                ("send", a, b, "10", "--fee", "2"),
+                ("mine", b, "--difficulty", "1"),
+            ):
+                result = run_cli(tmp, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            result = run_cli(tmp, "status")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            supply = parse_int(result.stdout, r"Tổng cung \(supply\): (-?\d+)")
+            self.assertEqual(supply, 100)
+
+            balances = {}
+            for addr in (a, b):
+                result = run_cli(tmp, "balance", addr)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                balances[addr] = parse_int(result.stdout, r"Số dư: (-?\d+)")
+            self.assertEqual(balances[a], 38)
+            self.assertEqual(balances[b], 62)
+            self.assertEqual(supply, sum(balances.values()))
+
+    def test_cli_mine_rejects_invalid_address(self):
+        # M2: the mine reward address must match the pinned address
+        # format; anything else is a clear error and mines nothing.
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("garbage", "NHU0123456789", "NHU0123456789AB"):
+                result = run_cli(tmp, "mine", bad)
+                self.assertEqual(result.returncode, 1, bad)
+                self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+            # No block was mined for any rejected address.
+            self.assertFalse((Path(tmp) / "chain.json").exists())
+
+    def test_cli_mine_difficulty_below_one_exits_1(self):
+        # M4: difficulty must be >= 1 via --difficulty or the env var;
+        # 0 or negative would make the PoW check vacuously true.
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("0", "-1"):
+                result = run_cli(
+                    tmp, "mine", "NHU000000000000", "--difficulty", bad
+                )
+                self.assertEqual(result.returncode, 1, bad)
+                self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+            result = run_cli(
+                tmp,
+                "mine",
+                "NHU000000000000",
+                extra_env={"NHUYBOT_DIFFICULTY": "0"},
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+            self.assertFalse((Path(tmp) / "chain.json").exists())
+
     def test_cli_corrupted_chain_file_reports_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "chain.json").write_text(
@@ -588,6 +838,72 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("Lỗi:", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
+
+    def test_cli_mempool_entry_missing_tx_id_reports_error(self):
+        # M3: a mempool entry that is a dict but lacks a tx_id string
+        # must degrade to a clear friendly error at load time, not a
+        # raw KeyError message ("'tx_id'") from deep inside send.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = nhuybot.WalletStore(Path(tmp) / "wallets.json")
+            sender = store.new()
+            (Path(tmp) / "mempool.json").write_text(
+                '[{"from": "x"}]', encoding="utf-8"
+            )
+            result = run_cli(
+                tmp, "send", sender["address"], "NHUbbbbbbbbbbbb", "1"
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            # Friendly message names the file; the raw KeyError text
+            # ("Lỗi: 'tx_id'" and nothing else) must be gone.
+            self.assertIn("mempool", result.stderr)
+
+    def test_cli_corrupt_wallet_entry_reports_error(self):
+        # M3: wallets.json with non-wallet entries must fail consistently
+        # for every wallet command (previously `wallet list` crashed with
+        # raw Python text while `wallet new` silently succeeded).
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "wallets.json").write_text('[1, "x"]', encoding="utf-8")
+            for args in (["wallet", "list"], ["wallet", "new"]):
+                result = run_cli(tmp, *args)
+                self.assertEqual(result.returncode, 1, args)
+                self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("subscriptable", result.stderr)
+
+    def test_cli_corrupt_chain_transactions_not_a_list(self):
+        # M3: a block whose transactions field is not a list must fail
+        # consistently across chain/status/balance/txs with a friendly
+        # error (previously `chain` exited 0 reporting len() of a string
+        # while the others crashed with raw Python text).
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_chain = {
+                "blocks": [
+                    {
+                        "index": 0,
+                        "timestamp": 0.0,
+                        "transactions": "notalist",
+                        "prev_hash": "0" * 64,
+                        "nonce": 0,
+                        "difficulty": 4,
+                    }
+                ]
+            }
+            (Path(tmp) / "chain.json").write_text(
+                json.dumps(bad_chain), encoding="utf-8"
+            )
+            for args in (
+                ["chain"],
+                ["status"],
+                ["balance", "NHUaaaaaaaaaaaa"],
+                ["txs", "NHUaaaaaaaaaaaa"],
+            ):
+                result = run_cli(tmp, *args)
+                self.assertEqual(result.returncode, 1, args)
+                self.assertTrue(result.stderr.startswith("Lỗi:"), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("string indices", result.stderr)
 
     def test_cli_mine_creates_missing_data_dir(self):
         # Parked finding: Chain.save does not create the data directory, so
@@ -625,6 +941,95 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("Lỗi:", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
+
+
+class CliSuccessPathTests(unittest.TestCase):
+    """Bonus (reviewer recommendation): CLI-level success-path tests for
+    send, balance, txs and chain, complementing the manual e2e.
+
+    Shared scenario: A mines 50, A sends 10 to B (fee 2), B mines — so
+    A=38, B=62, supply=100, height=2, and the send sits in block #2.
+    """
+
+    def _setup(self, tmp):
+        """Run the shared scenario through the CLI; return (a, b)."""
+        a = cli_new_wallet(tmp)
+        b = cli_new_wallet(tmp)
+        for args in (
+            ("mine", a, "--difficulty", "1"),
+            ("send", a, b, "10", "--fee", "2"),
+            ("mine", b, "--difficulty", "1"),
+        ):
+            result = run_cli(tmp, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return a, b
+
+    def test_cli_send_success_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = cli_new_wallet(tmp)
+            b = cli_new_wallet(tmp)
+            result = run_cli(tmp, "mine", a, "--difficulty", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Phần thưởng: 50 NHU", result.stdout)
+
+            result = run_cli(tmp, "send", a, b, "10", "--fee", "2")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Đã gửi 10 NHU", result.stdout)
+            self.assertIn(b, result.stdout)
+            self.assertIn("mempool", result.stdout)
+            # The tx is pending, not yet mined.
+            pool = json.loads(
+                (Path(tmp) / "mempool.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(pool), 1)
+            self.assertEqual(pool[0]["amount"], 10)
+            self.assertEqual(pool[0]["fee"], 2)
+
+    def test_cli_balance_success_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = self._setup(tmp)
+            result = run_cli(tmp, "balance", a)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Số dư: 38 NHU", result.stdout)
+            result = run_cli(tmp, "balance", b)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Số dư: 62 NHU", result.stdout)
+
+    def test_cli_txs_success_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = self._setup(tmp)
+            result = run_cli(tmp, "txs", a)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("gửi 10 NHU", result.stdout)
+            self.assertIn(b, result.stdout)
+            result = run_cli(tmp, "txs", b)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("nhận 10 NHU", result.stdout)
+            self.assertIn(a, result.stdout)
+            # An address with no history still succeeds.
+            stranger = cli_new_wallet(tmp)
+            result = run_cli(tmp, "txs", stranger)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Chưa có giao dịch nào.", result.stdout)
+
+    def test_cli_chain_success_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._setup(tmp)
+            result = run_cli(tmp, "chain")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for index in (0, 1, 2):
+                self.assertIn(f"Khối #{index}", result.stdout)
+            # The send is in block #2 (coinbase first, then the tx).
+            line2 = [
+                ln for ln in result.stdout.splitlines()
+                if ln.startswith("Khối #2")
+            ][0]
+            self.assertIn("2 giao dịch", line2)
+            result = run_cli(tmp, "chain", "--limit", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Khối #2", result.stdout)
+            self.assertNotIn("Khối #0", result.stdout)
+            self.assertNotIn("Khối #1", result.stdout)
 
 
 if __name__ == "__main__":

@@ -99,6 +99,9 @@ sai hoặc sai thứ tự. Khối đầu tiên (genesis) là khối cố định
 - Phần thưởng được trả về ví của người đào qua một giao dịch "coinbase" đặc
   biệt (`from: "system"`).
 - Người gửi trả `số_lượng + phí`; toàn bộ phí trong khối thuộc về người đào.
+- **Tổng cung (supply)** trong lệnh `status` chỉ tính lượng NHU phát hành mới
+  (tổng phần thưởng khối). Phí giao dịch là chuyển đổi số dư có sẵn giữa các
+  ví, không tạo thêm coin, nên không được tính vào supply.
 - Khi đào, mỗi giao dịch trong mempool được kiểm tra lại (địa chỉ, chữ ký, số
   dư, trùng lặp); giao dịch không hợp lệ bị loại kèm cảnh báo, việc đào vẫn
   tiếp tục với các giao dịch còn lại.

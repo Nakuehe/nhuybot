@@ -61,7 +61,9 @@ class Block:
     ):
         self.index = index
         self.timestamp = timestamp
-        self.transactions = transactions
+        # Copy so later mutation of the caller's list cannot change the
+        # block's transactions.
+        self.transactions = list(transactions)
         self.prev_hash = prev_hash
         self.nonce = nonce
         self.difficulty = difficulty
@@ -99,6 +101,12 @@ def create_genesis() -> Block:
 
     The timestamp is fixed at 0.0 so the genesis hash is deterministic
     across runs and machines.
+
+    The genesis block is exempt from proof-of-work by design: it is a
+    deterministic fixed block seeded directly into new chains (see
+    ``Chain.load_or_create``) and never passes through ``Chain.add_block``,
+    so its hash is not required to satisfy ``is_valid_proof()`` — at the
+    default difficulty it deliberately would not.
     """
     return Block(index=0, timestamp=0.0, transactions=[], prev_hash="0" * 64)
 
@@ -136,6 +144,9 @@ class Chain:
             raise ChainError(
                 f"index mismatch: expected {latest.index + 1}, got {block.index}"
             )
+        # Proof-of-work applies to every appended block. The genesis
+        # block is exempt by design (see create_genesis) and is seeded
+        # directly, never appended through this method.
         if not block.is_valid_proof():
             raise ChainError(
                 f"block {block.index} fails proof-of-work "
@@ -164,6 +175,17 @@ class Chain:
             raise ChainError(
                 f"corrupt chain file {p}: expected JSON object with a 'blocks' list"
             )
+        # Shape-check the raw entries BEFORE Block.from_dict: its
+        # transactions copy (list(...)) would silently turn a string
+        # into a list of single characters.
+        for i, b in enumerate(data["blocks"]):
+            if isinstance(b, dict) and not isinstance(
+                b.get("transactions"), list
+            ):
+                raise ChainError(
+                    f"file chuỗi khối hỏng ({p}): khối thứ {i} phải có "
+                    "'transactions' dạng danh sách"
+                )
         try:
             blocks = [Block.from_dict(b) for b in data["blocks"]]
         except (KeyError, TypeError) as exc:
@@ -239,6 +261,14 @@ class WalletStore:
                 raise ValueError(
                     f"corrupt wallet file {self.path}: expected a JSON list"
                 )
+            for i, entry in enumerate(data):
+                if not isinstance(entry, dict) or not isinstance(
+                    entry.get("address"), str
+                ):
+                    raise ValueError(
+                        f"file ví hỏng ({self.path}): mục thứ {i} phải là "
+                        "ví có 'address' dạng chuỗi"
+                    )
             self.wallets = data
 
     def list(self) -> list:
@@ -246,10 +276,13 @@ class WalletStore:
         return list(self.wallets)
 
     def get(self, address: str) -> Optional[dict]:
-        """Return the wallet with this address, or None."""
+        """Return a copy of the wallet with this address, or None.
+
+        The copy keeps callers from mutating the store's internals.
+        """
         for w in self.wallets:
             if w.get("address") == address:
-                return w
+                return dict(w)
         return None
 
     def new(self) -> dict:
@@ -390,7 +423,7 @@ class Mempool:
     def load(cls, path) -> "Mempool":
         """Read the mempool from path; a missing file gives an empty pool."""
         pool = cls(path)
-        p = Path(path)
+        p = pool.path
         if not p.exists():
             return pool
         try:
@@ -407,12 +440,24 @@ class Mempool:
             raise ValueError(
                 f"corrupt mempool file {p}: expected a JSON list"
             )
+        for i, entry in enumerate(data):
+            if not isinstance(entry, dict) or not isinstance(
+                entry.get("tx_id"), str
+            ):
+                raise ValueError(
+                    f"file mempool hỏng ({p}): mục thứ {i} phải là giao dịch "
+                    "có 'tx_id' dạng chuỗi"
+                )
         pool.txs = data
         return pool
 
     def add(self, tx) -> None:
         """Append a transaction to the pool."""
         self.txs.append(tx)
+
+    def replace(self, txs) -> None:
+        """Replace the pool's contents with a copy of txs."""
+        self.txs = list(txs)
 
     def list(self) -> list:
         """All pending transactions, in arrival order."""
@@ -432,19 +477,26 @@ def _resolve_difficulty(explicit: Optional[int]) -> int:
     """Resolve the PoW difficulty.
 
     Order: explicit argument > NHUYBOT_DIFFICULTY environment variable >
-    DEFAULT_DIFFICULTY. A non-integer environment value is a clear error.
+    DEFAULT_DIFFICULTY. A non-integer environment value is a clear error,
+    and the difficulty must be at least 1 (a difficulty below 1 would
+    make the proof-of-work check vacuously true).
     """
     if explicit is not None:
-        return explicit
-    env_value = os.environ.get("NHUYBOT_DIFFICULTY")
-    if env_value is not None:
-        try:
-            return int(env_value)
-        except ValueError:
-            raise ValueError(
-                f"NHUYBOT_DIFFICULTY phải là số nguyên, nhận được: {env_value!r}"
-            ) from None
-    return DEFAULT_DIFFICULTY
+        difficulty = explicit
+    else:
+        env_value = os.environ.get("NHUYBOT_DIFFICULTY")
+        if env_value is not None:
+            try:
+                difficulty = int(env_value)
+            except ValueError:
+                raise ValueError(
+                    f"NHUYBOT_DIFFICULTY phải là số nguyên, nhận được: {env_value!r}"
+                ) from None
+        else:
+            difficulty = DEFAULT_DIFFICULTY
+    if difficulty < 1:
+        raise ValueError("Độ khó phải là số nguyên từ 1 trở lên.")
+    return difficulty
 
 
 def mine_block(
@@ -458,7 +510,12 @@ def mine_block(
     so the mempool duplicate check would be redundant while the chain
     duplicate check still applies. Invalid transactions (and entries
     that are not transaction objects at all) are dropped with a warning
-    on stderr; mining continues with the rest. The coinbase transaction
+    on stderr; mining continues with the rest. On top of the per-tx
+    validation, a per-sender aggregate cap drops any tx whose
+    cumulative (amount + fee) together with the already-included txs
+    from the same sender would exceed that sender's confirmed balance —
+    defense in depth for hand-edited mempool files, since validate_tx
+    cannot see same-sender pending spends. The coinbase transaction
     pays ``BLOCK_REWARD`` plus the fees of all included transactions to
     ``miner_address``. Proof-of-work is brute-forced over the nonce, the
     block is appended via ``chain.add_block``, the mined transactions
@@ -469,6 +526,7 @@ def mine_block(
 
     included = []
     remaining = []
+    spent_by_sender = {}
     for tx in mempool.list():
         if not isinstance(tx, dict):
             print(
@@ -485,6 +543,20 @@ def mine_block(
             )
             remaining.append(tx)
             continue
+        sender = tx["from"]
+        cost = tx["amount"] + tx["fee"]
+        cumulative = spent_by_sender.get(sender, 0)
+        balance = confirmed_balance(sender, chain)
+        if cumulative + cost > balance:
+            print(
+                f"Cảnh báo: bỏ qua giao dịch của {sender} vì vượt số dư "
+                f"(đã tính {cumulative}, cần thêm {cost}, "
+                f"số dư {balance}).",
+                file=sys.stderr,
+            )
+            remaining.append(tx)
+            continue
+        spent_by_sender[sender] = cumulative + cost
         included.append(tx)
 
     fees = sum(tx["fee"] for tx in included)
@@ -513,7 +585,7 @@ def mine_block(
     chain.add_block(block)
 
     # Only the mined transactions leave the mempool; dropped ones stay.
-    mempool.txs = remaining
+    mempool.replace(remaining)
 
     chain.save(get_data_dir() / "chain.json")
     mempool.save()
@@ -561,6 +633,30 @@ def _cmd_send(args) -> int:
     error = validate_tx(tx, chain, store, mempool.ids())
     if error is not None:
         raise ValueError(error)
+    # validate_tx only sees the confirmed balance; a sender's pending
+    # spends must be accounted for here, otherwise two ordinary sends
+    # could jointly overspend the wallet (aggregate-overspend guard).
+    confirmed = confirmed_balance(args.src, chain)
+    pending = 0
+    for ptx in mempool.list():
+        if ptx.get("from") != args.src:
+            continue
+        amount = ptx.get("amount")
+        fee = ptx.get("fee")
+        if (
+            isinstance(amount, int)
+            and not isinstance(amount, bool)
+            and isinstance(fee, int)
+            and not isinstance(fee, bool)
+        ):
+            pending += amount + fee
+    available = confirmed - pending
+    if available < args.amount + args.fee:
+        raise ValueError(
+            f"Số dư khả dụng không đủ: hiện có {available} "
+            f"(đã xác nhận {confirmed}, đang chờ {pending}), "
+            f"cần {args.amount + args.fee} (gồm phí)."
+        )
     mempool.add(tx)
     mempool.save()
     print(
@@ -572,6 +668,8 @@ def _cmd_send(args) -> int:
 
 
 def _cmd_mine(args) -> int:
+    if not _ADDRESS_RE.fullmatch(args.address):
+        raise ValueError("Địa chỉ nhận thưởng không hợp lệ.")
     # Chain.save does not create the data directory; do it before saving.
     get_data_dir().mkdir(parents=True, exist_ok=True)
     chain = Chain.load_or_create(get_data_dir() / "chain.json")
@@ -641,11 +739,18 @@ def _cmd_status(args) -> int:
     chain = Chain.load_or_create(get_data_dir() / "chain.json")
     store = WalletStore(get_data_dir() / "wallets.json")
     mempool = Mempool.load(get_data_dir() / "mempool.json")
-    supply = sum(
-        tx["amount"]
-        for tx in all_transactions(chain)
-        if tx["from"] == "system"
+    txs = all_transactions(chain)
+    # Supply counts reward-only issuance. A coinbase pays reward + the
+    # block's fees, but fees are transfers of existing money (sender ->
+    # miner), not new creation, so subtract them to reconcile with the
+    # sum of confirmed balances.
+    coinbase_total = sum(
+        tx["amount"] for tx in txs if tx["from"] == "system"
     )
+    fees_total = sum(
+        tx["fee"] for tx in txs if tx["from"] != "system"
+    )
+    supply = coinbase_total - fees_total
     print(f"Chiều cao (height): {len(chain.blocks) - 1}")
     print(f"Tổng cung (supply): {supply} {TICKER}")
     print(f"Độ khó mới nhất (difficulty): {chain.latest.difficulty}")
