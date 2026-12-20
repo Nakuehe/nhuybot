@@ -1,4 +1,4 @@
-"""Tests for nhuybot core: Block, Proof-of-Work, Chain persistence.
+"""Tests for nhuybot core: Block, Proof-of-Work, Chain persistence, wallets.
 
 Run from the project root:  python3 tests/test_nhuybot.py -v
 """
@@ -126,6 +126,54 @@ class ChainTests(unittest.TestCase):
             self.assertEqual(genesis.index, 0)
             self.assertEqual(genesis.prev_hash, "0" * 64)
             self.assertEqual(genesis.transactions, [])
+
+
+class WalletTests(unittest.TestCase):
+    def test_address_format_and_determinism(self):
+        priv = "deadbeef"
+        addr1 = nhuybot.derive_address(nhuybot.derive_public(priv))
+        addr2 = nhuybot.derive_address(nhuybot.derive_public(priv))
+        self.assertEqual(addr1, addr2)
+        self.assertTrue(
+            re.fullmatch(r"NHU[0-9a-f]{12}", addr1),
+            "address does not match NHU + 12 lowercase hex chars: %r" % addr1,
+        )
+
+    def test_sign_verify_roundtrip(self):
+        wallet = nhuybot.new_wallet()
+        payload = {"to": "NHU0123456789ab", "amount": 5, "fee": 0}
+        sig = nhuybot.sign_payload(wallet["private_key"], payload)
+        self.assertTrue(
+            nhuybot.verify_payload(wallet["private_key"], payload, sig)
+        )
+
+    def test_verify_fails_with_wrong_private_key(self):
+        w1 = nhuybot.new_wallet()
+        w2 = nhuybot.new_wallet()
+        payload = {"to": "NHU0123456789ab", "amount": 5}
+        sig = nhuybot.sign_payload(w1["private_key"], payload)
+        self.assertFalse(
+            nhuybot.verify_payload(w2["private_key"], payload, sig)
+        )
+
+
+class WalletStoreTests(unittest.TestCase):
+    def test_wallet_store_new_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wallets.json"
+            store = nhuybot.WalletStore(path)
+            w1 = store.new()
+            w2 = store.new()
+            self.assertEqual(len(store.list()), 2)
+
+            reopened = nhuybot.WalletStore(path)
+            self.assertEqual(len(reopened.list()), 2)
+            self.assertEqual(reopened.list(), store.list())
+            found = reopened.get(w1["address"])
+            self.assertIsNotNone(found)
+            self.assertEqual(found["address"], w1["address"])
+            self.assertEqual(found["private_key"], w1["private_key"])
+            self.assertIsNone(reopened.get("NHUffffffffffff"))
 
 
 if __name__ == "__main__":

@@ -1,14 +1,17 @@
 """Core of the nhuybot simulated cryptocurrency.
 
-Provides Block with proof-of-work and Chain with JSON persistence, part
-of a zero-dependency single-file project (Python 3.9+, stdlib only).
-Wallets, transactions, mining, and the CLI are added to this module in
-later increments.
+Provides Block with proof-of-work, Chain with JSON persistence, and
+wallets with a toy signature scheme, part of a zero-dependency
+single-file project (Python 3.9+, stdlib only). Transactions, mining,
+and the CLI are added to this module in later increments.
 """
 
 import hashlib
+import hmac
 import json
 import os
+import secrets
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -171,3 +174,89 @@ class Chain:
         if not p.exists():
             return cls([create_genesis()])
         return cls.load(p)
+
+
+def derive_public(private_key: str) -> str:
+    """Derive a public key from a private key (deliberately toy-grade)."""
+    return sha256_hex("nhuybot-pub:" + private_key)
+
+
+def derive_address(public_key: str) -> str:
+    """Derive an address: NHU + first 12 hex chars of the public-key hash."""
+    return TICKER + sha256_hex(public_key)[:12]
+
+
+def new_wallet() -> dict:
+    """Create a fresh wallet dict with a random 32-byte hex private key."""
+    private_key = secrets.token_hex(32)
+    public_key = derive_public(private_key)
+    return {
+        "address": derive_address(public_key),
+        "private_key": private_key,
+        "public_key": public_key,
+        "created_at": time.time(),
+    }
+
+
+def sign_payload(private_key: str, payload: dict) -> str:
+    """TOY signature: HMAC-SHA256 over the canonical payload.
+
+    Not real cryptography: the private key doubles as the HMAC key, so
+    anyone holding it can forge signatures. It exists only to give the
+    simulation a verifiable ownership signal.
+    """
+    msg = canonical(payload).encode("utf-8")
+    return hmac.new(private_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def verify_payload(private_key: str, payload: dict, signature: str) -> bool:
+    """Check a signature by recomputing the HMAC and comparing digests."""
+    expected = sign_payload(private_key, payload)
+    return hmac.compare_digest(expected, signature)
+
+
+class WalletStore:
+    """A collection of wallets persisted as a JSON list at path."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.wallets = []
+        if self.path.exists():
+            try:
+                raw = self.path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ValueError(f"cannot read wallet file {self.path}: {exc}")
+            try:
+                data = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(
+                    f"corrupt wallet file {self.path}: invalid JSON ({exc})"
+                )
+            if not isinstance(data, list):
+                raise ValueError(
+                    f"corrupt wallet file {self.path}: expected a JSON list"
+                )
+            self.wallets = data
+
+    def list(self) -> list:
+        """All wallets, in creation order."""
+        return list(self.wallets)
+
+    def get(self, address: str) -> Optional[dict]:
+        """Return the wallet with this address, or None."""
+        for w in self.wallets:
+            if w.get("address") == address:
+                return w
+        return None
+
+    def new(self) -> dict:
+        """Create a wallet, add it to the store, and persist."""
+        wallet = new_wallet()
+        self.wallets.append(wallet)
+        self.save()
+        return wallet
+
+    def save(self) -> None:
+        """Write wallets to path as canonical JSON, creating parent dirs."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(canonical(self.wallets), encoding="utf-8")
